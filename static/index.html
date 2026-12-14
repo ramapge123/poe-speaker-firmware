@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PoE Speaker firmware</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+    code { background: #f2f2f2; padding: 0 .3em; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <h1>PoE Speaker firmware</h1>
+  <p>First install only. Plug the ESP32-S3 DevKit into this computer with the USB-C port
+     marked <code>USB</code> or <code>COM</code>, then press Install (Chrome or Edge).</p>
+  <esp-web-install-button manifest="firmware/manifest.json"></esp-web-install-button>
+  <h2>After that</h2>
+  <ol>
+    <li>Fit the DevKit to the speaker board, plug in Ethernet (PoE+ or the 24 V jack).</li>
+    <li>Home Assistant discovers it under Settings → Devices &amp; services. Add it.</li>
+    <li>Music Assistant finds it as a Sendspin player.</li>
+    <li>New firmware shows up as an update in Home Assistant. Press Install.</li>
+  </ol>
+</body>
+</html>

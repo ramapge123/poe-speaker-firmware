@@ -1,0 +1,274 @@
+# PoE+ ESP32-S3 stereo speaker (Rev A base board + ESP32-S3 DevKitC-1 N16R8)
+# Public build: no Wi-Fi, no secrets. Each board gets a unique name from its MAC,
+# and Home Assistant sets its own API encryption key when the board is adopted.
+substitutions:
+  name: poe-speaker
+  friendly_name: PoE Speaker
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: true
+  project:
+    name: ramapge123.poe-speaker
+    version: "0.3.0"     # bump this and tag the repo vX.Y.Z to release
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  flash_mode: qio
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: mxic
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+
+debug:
+  update_interval: 30s
+
+api:
+  encryption: {}         # no key: Home Assistant provides one when it adopts the board
+
+ota:
+  - platform: esphome
+  - platform: http_request
+
+http_request:
+
+# Checks GitHub Pages for a newer release; shows as an update card in Home Assistant
+update:
+  - platform: http_request
+    name: Firmware
+    source: https://ramapge123.github.io/poe-speaker-firmware/firmware/manifest.json
+    update_interval: 6h
+
+# Lets the ESPHome dashboard "adopt" the board and keep tracking this file
+dashboard_import:
+  package_import_url: github://ramapge123/poe-speaker-firmware/firmware/poe-speaker.yaml@main
+  import_full_config: false
+
+# Wired only: Ethernet (W5500 via the PoE jack). Wi-Fi removed so the board has
+# a single IP and Sendspin's clock sync runs over one interface.
+ethernet:
+  type: W5500
+  clk_pin: GPIO12        # SPI_SCLK
+  mosi_pin: GPIO11       # SPI_MOSI
+  miso_pin: GPIO13       # SPI_MISO
+  cs_pin: GPIO10         # ETH_CS
+  interrupt_pin: GPIO9   # ETH_INT
+  reset_pin: GPIO14      # ETH_RST
+  clock_speed: 20MHz     # a little under the 26.67 MHz default; the SPI traces are long
+
+# ---------------------------------------------------------------------------
+# Amplifier: TAS5805M at I2C 0x2D, PDN on IO15, FAULT (ADR pin) on IO16
+# ---------------------------------------------------------------------------
+i2c:
+  sda: GPIO8
+  scl: GPIO18
+  frequency: 400kHz
+  scan: true             # the log should list 0x2D at boot
+
+i2s_audio:
+  - id: i2s_output
+    i2s_lrclk_pin: GPIO6
+    i2s_bclk_pin: GPIO5
+
+audio_dac:
+  - platform: tas58xx
+    model: tas5805m
+    id: amp
+    enable_pin: GPIO15   # AMP_PDN (10k pull-down on the board keeps the amp off until now)
+    analog_gain: -10dB   # 0.5 dB steps, max 0dB
+    volume_min_db: -50dB # bottom of the volume slider
+    volume_max_db: 0dB   # avoids clipping full-scale audio
+    modulation: 1spw_mode # far lower idle/low-volume losses than BD (BD ran the amp to ~97 C)
+
+speaker:
+  - platform: i2s_audio
+    id: amp_speaker
+    i2s_audio_id: i2s_output
+    i2s_dout_pin: GPIO7
+    dac_type: external
+    channel: stereo
+    sample_rate: 48000
+    audio_dac: amp
+    buffer_duration: 1000ms  # more slack between the network and the I2S output (default 500 ms)
+
+# Sendspin player: Music Assistant finds it on its own
+sendspin:
+
+media_source:
+  - platform: sendspin
+    id: sendspin_source
+    task_stack_in_psram: true
+    # Ask Music Assistant for Opus first: ~10x less data than FLAC over the W5500.
+    # FLAC stays as the fallback.
+    codecs:
+      - opus
+      - flac
+
+media_player:
+  - platform: speaker_source
+    id: player
+    name: None
+    volume_initial: 20%
+    media_pipeline:
+      speaker: amp_speaker
+      sources:
+        - sendspin_source
+
+# ---------------------------------------------------------------------------
+# Board sensors
+# ---------------------------------------------------------------------------
+binary_sensor:
+  - platform: gpio
+    name: PoE+ detected
+    pin:
+      number: GPIO17     # AT_N: opto pulls it low on an 802.3at (PoE+) port
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+  # read from the amp's fault registers over I2C (no idle "fault" noise)
+  - platform: tas58xx
+    have_fault:
+      name: Amp fault
+    pvdd_under_voltage:
+      name: Amp supply under-voltage
+    pvdd_over_voltage:
+      name: Amp supply over-voltage
+    left_channel_dc_fault:
+      name: Amp left DC fault
+    right_channel_dc_fault:
+      name: Amp right DC fault
+    left_channel_over_current:
+      name: Amp left over-current
+    right_channel_over_current:
+      name: Amp right over-current
+    over_temp_warning:
+      name: Amp over-temperature warning
+    over_temp_shutdown:
+      name: Amp over-temperature shutdown
+    clock_fault:
+      name: Amp clock fault
+
+  # Alarms
+  - platform: template
+    id: supply_sag
+    name: 24V supply sag
+    device_class: problem
+    # below 22 V for 10 s; sags this deep while playing mean the PoE budget is running out
+    lambda: |-
+      if (isnan(id(v24_bus).state)) return {};
+      return id(v24_bus).state < 22.0;
+    filters:
+      - delayed_on: 10s
+      - delayed_off: 30s
+  - platform: template
+    id: amp_hot
+    name: Amp temperature high
+    device_class: heat
+    lambda: |-
+      if (isnan(id(amp_temp).state)) return {};
+      if (id(amp_temp).state > 70.0) return true;   // on above 70 C
+      if (id(amp_temp).state < 65.0) return false;  // off again below 65 C
+      return id(amp_hot).state;
+    on_press:
+      - if:
+          condition:
+            switch.is_on: auto_volume_cut
+          then:
+            - logger.log:
+                level: WARN
+                format: "Amp above 70 C: cutting volume to 30%%"
+            - media_player.volume_set:
+                id: player
+                volume: 30%
+
+sensor:
+  - platform: adc
+    id: v24_bus
+    name: 24V bus
+    pin: GPIO2           # V24_SENSE, 100k/10k divider (divide by 11)
+    attenuation: 12db
+    update_interval: 2s  # fast enough to catch sag on bass hits
+    filters:
+      - multiply: 11.0
+      - sliding_window_moving_average:
+          window_size: 3
+          send_every: 3  # publishes every 6 s
+    accuracy_decimals: 1
+    unit_of_measurement: V
+
+  - platform: adc
+    id: ntc_volts
+    pin: GPIO1           # AMP_NTC: 10k 1% to 3.3V, 10k B3950 NTC to GND
+    attenuation: 12db
+    update_interval: 10s
+  - platform: resistance
+    id: ntc_ohms
+    sensor: ntc_volts
+    configuration: DOWNSTREAM
+    resistor: 10kOhm
+    reference_voltage: 3.3V
+  - platform: ntc
+    id: amp_temp
+    sensor: ntc_ohms
+    name: Amp temperature
+    calibration:
+      b_constant: 3950
+      reference_temperature: 25°C
+      reference_resistance: 10kOhm
+
+  # Board health
+  - platform: uptime
+    name: Uptime
+    entity_category: diagnostic
+  - platform: internal_temperature
+    name: ESP temperature
+    entity_category: diagnostic
+  - platform: debug
+    free:
+      name: Free internal memory
+    psram:
+      name: Free PSRAM
+    loop_time:
+      name: Loop time
+
+text_sensor:
+  - platform: ethernet_info
+    ip_address:
+      name: Ethernet IP
+    mac_address:
+      name: Ethernet MAC
+    dns_address:
+      name: Ethernet DNS
+
+# ---------------------------------------------------------------------------
+# Controls
+# ---------------------------------------------------------------------------
+select:
+  - platform: tas58xx
+    mixer_mode:
+      name: Amp channel mode   # Stereo / Stereo inverse / Mono / Left / Right
+
+switch:
+  - platform: tas58xx
+    activate:
+      name: Amp active         # off = amp deep sleep; ON again after every boot
+  - platform: template
+    id: auto_volume_cut
+    name: Cut volume when amp hot
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+button:
+  - platform: restart
+    name: Restart

@@ -1,0 +1,87 @@
+name: Publish firmware
+
+# Push a tag like v0.3.1 (matching esphome.project.version in the YAML) to release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  YAML: firmware/poe-speaker.yaml
+  ESPHOME_VERSION: "2026.11.3"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ESPHome
+        run: pip install "esphome==${ESPHOME_VERSION}"
+
+      - name: Read project version
+        id: ver
+        run: |
+          VERSION=$(grep -E '^\s+version:' "$YAML" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match project version $VERSION in $YAML"
+            exit 1
+          fi
+
+      - name: Cache ESPHome toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.espressif
+            firmware/.esphome/build
+          key: esphome-${{ env.ESPHOME_VERSION }}-${{ hashFiles('firmware/*.yaml') }}
+          restore-keys: esphome-${{ env.ESPHOME_VERSION }}-
+
+      - name: Compile
+        run: esphome compile "$YAML"
+
+      - name: Build site
+        run: |
+          mkdir -p site
+          cp static/index.html site/
+          python tools/make_manifest.py "$YAML" site "${{ steps.ver.outputs.version }}" \
+            "https://github.com/${{ github.repository }}/releases/tag/v${{ steps.ver.outputs.version }}"
+
+      - name: GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" site/firmware/*.bin site/firmware/manifest.json \
+            --title "$GITHUB_REF_NAME" --generate-notes
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
