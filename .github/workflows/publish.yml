@@ -1,6 +1,8 @@
 name: Publish firmware
 
-# Push a tag like v0.3.1 (matching esphome.project.version in the YAML) to release.
+# Release: bump esphome.project.version in the YAML, then either press "Run workflow"
+# (Actions tab) or push a matching tag like v0.4.1. Both build the firmware, publish
+# the Pages site the boards check, and create (or refresh) the GitHub release vX.Y.Z.
 on:
   push:
     tags: ["v*"]
@@ -65,12 +67,18 @@ jobs:
             "https://github.com/${{ github.repository }}/releases/tag/v${{ steps.ver.outputs.version }}"
 
       - name: GitHub release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.ver.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" site/firmware/*.bin site/firmware/manifest.json \
-            --title "$GITHUB_REF_NAME" --generate-notes
+          FILES="site/firmware/poe-speaker.factory.bin site/firmware/poe-speaker.ota.bin site/firmware/manifest.json"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists: replacing its files (bump the version for boards to see an update)"
+            gh release upload "$TAG" $FILES --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" $FILES --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          fi
 
       - uses: actions/upload-pages-artifact@v3
         with:
