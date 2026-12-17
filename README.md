@@ -16,14 +16,17 @@ checks its MD5 before rebooting.
 
 ## Releasing
 
-1. Change `firmware/poe-speaker.yaml` and bump `esphome.project.version` (e.g. `0.4.1`).
+1. Change `firmware/poe-speaker.yaml` and bump `esphome.project.version` (e.g. `0.4.2`).
 2. Commit and push to `main`.
-3. Actions → **Publish firmware** → **Run workflow** (or push a matching tag `v0.4.1`).
 
-The workflow compiles the firmware, updates the Pages site the boards check, and
-creates the GitHub release `v<version>` with the binaries and release notes.
-Running it again without bumping the version just replaces that release's files;
-boards only offer an update when the version number goes up.
+That's it. The **Publish firmware** workflow sees a version with no release yet,
+compiles the firmware, updates the Pages site the boards check, and creates the
+GitHub release `v<version>` with the binaries and release notes. Boards offer the
+update within 6 hours.
+
+- Pushes that don't change the version (or don't touch `firmware/`) build nothing.
+- **Run workflow** in the Actions tab forces a rebuild of the current version and
+  refreshes its release (boards only update when the version number goes up).
 
 ## One-time GitHub setup
 

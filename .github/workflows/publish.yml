@@ -1,10 +1,14 @@
 name: Publish firmware
 
-# Release: bump esphome.project.version in the YAML, then either press "Run workflow"
-# (Actions tab) or push a matching tag like v0.4.1. Both build the firmware, publish
-# the Pages site the boards check, and create (or refresh) the GitHub release vX.Y.Z.
+# Release: bump esphome.project.version in firmware/poe-speaker.yaml and push to main.
+# If that version has no GitHub release yet, this builds the firmware, publishes the
+# Pages site the boards check, and creates the release vX.Y.Z automatically.
+# Pushes that don't change the version are skipped. "Run workflow" (Actions tab) or a
+# tag push forces a build and refreshes the release for the current version.
 on:
   push:
+    branches: [main]
+    paths: ["firmware/**"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -22,7 +26,30 @@ env:
   ESPHOME_VERSION: "2026.11.3"
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is this version already released?
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -E '^\s+version:' "$YAML" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "branch" ]] && \
+             gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$VERSION is already released: nothing to build (bump the version to release)"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building v$VERSION"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
