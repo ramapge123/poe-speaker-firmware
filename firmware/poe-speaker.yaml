@@ -11,7 +11,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: ramapge123.poe-speaker
-    version: "0.4.0"     # bump this and tag the repo vX.Y.Z to release
+    version: "0.4.1"     # bump this and tag the repo vX.Y.Z to release
   on_boot:
     # Workaround: the community tas58xx driver ANDs the modulation bits instead of
     # setting them, so "modulation: 1SPW_MODE" never takes effect and the amp runs
@@ -35,6 +35,15 @@ esphome:
           amp_dev->write_byte(0x03, 0x03);                     // back to Play
           amp_dev->read_byte(0x02, &after);
           ESP_LOGI("amp", "Modulation forced to 1SPW: DEVICE_CTRL_1 0x%02X -> 0x%02X", before, after);
+          // Re-apply the saved "Analog gain" slider value (overrides analog_gain below)
+          float g = id(analog_gain_live).state;
+          if (!std::isnan(g) && g <= 0.0f && g >= -15.5f) {
+            uint8_t again = 0;
+            if (amp_dev->read_byte(0x54, &again)) {
+              amp_dev->write_byte(0x54, (again & 0xE0) | (uint8_t) (-g * 2.0f));
+              ESP_LOGI("amp", "Analog gain set to %.1f dB from the slider", g);
+            }
+          }
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -553,6 +562,34 @@ number:
     left_eq_gain_16000Hz:
       id: eq_16000
       name: EQ 16000 Hz
+
+  # Live analog gain (sets the loudest the amp can go). Writes the amp's AGAIN
+  # register (0x54) directly; the value is kept across reboots and re-applied at boot.
+  - platform: template
+    id: analog_gain_live
+    name: Analog gain
+    unit_of_measurement: dB
+    min_value: -15.5
+    max_value: 0
+    step: 0.5
+    mode: slider
+    optimistic: true
+    restore_value: true
+    initial_value: -10
+    entity_category: config
+    set_action:
+      - lambda: |-
+          auto *amp_dev = id(amp);
+          uint8_t again = 0;
+          amp_dev->write_byte(0x00, 0x00);   // page 0
+          amp_dev->write_byte(0x7F, 0x00);   // book 0
+          amp_dev->write_byte(0x00, 0x00);   // page 0
+          if (!amp_dev->read_byte(0x54, &again)) {
+            ESP_LOGW("amp", "Could not read AGAIN register");
+            return;
+          }
+          amp_dev->write_byte(0x54, (again & 0xE0) | (uint8_t) (-x * 2.0f));
+          ESP_LOGI("amp", "Analog gain set to %.1f dB", x);
 
 switch:
   - platform: tas58xx
