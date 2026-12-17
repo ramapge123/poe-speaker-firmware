@@ -11,7 +11,30 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: ramapge123.poe-speaker
-    version: "0.3.0"     # bump this and tag the repo vX.Y.Z to release
+    version: "0.4.0"     # bump this and tag the repo vX.Y.Z to release
+  on_boot:
+    # Workaround: the community tas58xx driver ANDs the modulation bits instead of
+    # setting them, so "modulation: 1SPW_MODE" never takes effect and the amp runs
+    # in BD mode (hot). Force DAMP_MOD = 1SPW in DEVICE_CTRL_1 (reg 0x02) after the
+    # driver's setup, switching to Hi-Z around the change as the datasheet advises.
+    priority: -100
+    then:
+      - delay: 3s
+      - lambda: |-
+          auto *amp_dev = id(amp);
+          uint8_t before = 0, after = 0;
+          amp_dev->write_byte(0x00, 0x00);   // page 0
+          amp_dev->write_byte(0x7F, 0x00);   // book 0
+          amp_dev->write_byte(0x00, 0x00);   // page 0
+          if (!amp_dev->read_byte(0x02, &before)) {
+            ESP_LOGW("amp", "Could not read DEVICE_CTRL_1 to set 1SPW");
+            return;
+          }
+          amp_dev->write_byte(0x03, 0x02);                     // Hi-Z
+          amp_dev->write_byte(0x02, (before & 0xFC) | 0x01);   // DAMP_MOD = 1SPW
+          amp_dev->write_byte(0x03, 0x03);                     // back to Play
+          amp_dev->read_byte(0x02, &after);
+          ESP_LOGI("amp", "Modulation forced to 1SPW: DEVICE_CTRL_1 0x%02X -> 0x%02X", before, after);
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -48,6 +71,13 @@ update:
     source: https://ramapge123.github.io/poe-speaker-firmware/firmware/manifest.json
     update_interval: 6h
 
+# Community TAS58xx driver (mrtoy-me / Sonocotta) with the amp's 15-band EQ.
+# It replaces ESPHome's built-in tas58xx component of the same name.
+external_components:
+  - source: github://mrtoy-me/esphome-tas58xx@main
+    components: [tas58xx]
+    refresh: 1d
+
 # Lets the ESPHome dashboard "adopt" the board and keep tracking this file
 dashboard_import:
   package_import_url: github://ramapge123/poe-speaker-firmware/firmware/poe-speaker.yaml@main
@@ -81,13 +111,15 @@ i2s_audio:
 
 audio_dac:
   - platform: tas58xx
-    model: tas5805m
     id: amp
+    tas58xx_dac: TAS5805M
     enable_pin: GPIO15   # AMP_PDN (10k pull-down on the board keeps the amp off until now)
     analog_gain: -10dB   # 0.5 dB steps, max 0dB
-    volume_min_db: -50dB # bottom of the volume slider
-    volume_max_db: 0dB   # avoids clipping full-scale audio
-    modulation: 1spw_mode # far lower idle/low-volume losses than BD (BD ran the amp to ~97 C)
+    volume_min: -50dB    # bottom of the volume slider
+    volume_max: 0dB      # avoids clipping full-scale audio
+    modulation: 1SPW_MODE # far lower idle/low-volume losses than BD (BD ran the amp to ~97 C)
+    refresh_eq: MANUAL   # EQ is applied once audio is playing (see media_player on_play)
+    ignore_fault: NONE   # clear clock faults too, so the clock-fault sensor resets once audio flows
 
 speaker:
   - platform: i2s_audio
@@ -99,6 +131,30 @@ speaker:
     sample_rate: 48000
     audio_dac: amp
     buffer_duration: 1000ms  # more slack between the network and the I2S output (default 500 ms)
+
+  # Mixer: music and announcements share the amp; music ducks under announcements
+  - platform: mixer
+    id: mixer_speaker_id
+    output_speaker: amp_speaker
+    num_channels: 2
+    task_stack_in_psram: true
+    source_speakers:
+      - id: media_mixing_input
+        timeout: never
+      - id: announcement_mixing_input
+        timeout: never
+
+  # Resamplers bring every source to the amp's 48 kHz (TTS often arrives at 22-24 kHz)
+  - platform: resampler
+    id: media_resampling_speaker
+    output_speaker: media_mixing_input
+    sample_rate: 48000
+    task_stack_in_psram: true
+  - platform: resampler
+    id: announcement_resampling_speaker
+    output_speaker: announcement_mixing_input
+    sample_rate: 48000
+    task_stack_in_psram: true
 
 # Sendspin player: Music Assistant finds it on its own
 sendspin:
@@ -113,15 +169,104 @@ media_source:
       - opus
       - flac
 
+  # Plays Home Assistant announcements / text-to-speech from a URL
+  - platform: audio_http
+    id: announcement_source
+    task_stack_in_psram: true
+
 media_player:
   - platform: speaker_source
     id: player
     name: None
     volume_initial: 20%
     media_pipeline:
-      speaker: amp_speaker
+      speaker: media_resampling_speaker
       sources:
         - sendspin_source
+    announcement_pipeline:
+      speaker: announcement_resampling_speaker
+      format: FLAC
+      sample_rate: 48000
+      num_channels: 2
+      sources:
+        - announcement_source
+    on_state:
+      # Auto-sleep: wake the amp the moment anything plays or is announced
+      - if:
+          condition:
+            or:
+              - media_player.is_playing: player
+              - media_player.is_announcing: player
+          then:
+            - lambda: 'id(last_audio_ms) = millis();'
+            - if:
+                condition:
+                  switch.is_off: amp_enable
+                then:
+                  - switch.turn_on: amp_enable
+    on_announcement:
+      # Duck the music 20 dB while an announcement plays
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 20
+          duration: 0.5s
+    on_idle:
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 0
+          duration: 1.0s
+    on_play:
+      # Restore music level after an announcement
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 0
+          duration: 1.0s
+      # The amp only accepts EQ writes once it has an I2S clock, so switch the
+      # EQ on at the first play after each boot. You can turn it off again in HA.
+      - if:
+          condition:
+            lambda: 'return !id(eq_applied);'
+          then:
+            - delay: 1s
+            - select.set:
+                id: eq_mode
+                option: "EQ 15 Band"
+            - globals.set:
+                id: eq_applied
+                value: 'true'
+
+globals:
+  - id: eq_applied
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: last_audio_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+# Auto-sleep: put the amp to sleep after 5 minutes with nothing playing.
+# Sleep keeps all amp settings (1SPW, EQ, gain); only the output stage stops switching.
+interval:
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            or:
+              - media_player.is_playing: player
+              - media_player.is_announcing: player
+          then:
+            - lambda: 'id(last_audio_ms) = millis();'
+          else:
+            - if:
+                condition:
+                  and:
+                    - switch.is_on: amp_auto_sleep
+                    - switch.is_on: amp_enable
+                    - lambda: 'return (millis() - id(last_audio_ms)) > 300000UL;'
+                then:
+                  - logger.log: "No audio for 5 min: putting the amp to sleep"
+                  - switch.turn_off: amp_enable
 
 # ---------------------------------------------------------------------------
 # Board sensors
@@ -135,13 +280,14 @@ binary_sensor:
       mode:
         input: true
         pullup: true
-  # read from the amp's fault registers over I2C (no idle "fault" noise)
+  # read from the amp's fault registers over I2C
   - platform: tas58xx
     have_fault:
       name: Amp fault
-    pvdd_under_voltage:
+      exclude: NONE      # include clock faults, as before
+    pcdd_under_voltage:
       name: Amp supply under-voltage
-    pvdd_over_voltage:
+    pcdd_over_voltage:
       name: Amp supply over-voltage
     left_channel_dc_fault:
       name: Amp left DC fault
@@ -155,7 +301,7 @@ binary_sensor:
       name: Amp over-temperature warning
     over_temp_shutdown:
       name: Amp over-temperature shutdown
-    clock_fault:
+    clock fault:
       name: Amp clock fault
 
   # Alarms
@@ -176,8 +322,8 @@ binary_sensor:
     device_class: heat
     lambda: |-
       if (isnan(id(amp_temp).state)) return {};
-      if (id(amp_temp).state > 70.0) return true;   // on above 70 C
-      if (id(amp_temp).state < 65.0) return false;  // off again below 65 C
+      if (id(amp_temp).state > 75.0) return true;   // on above 75 C
+      if (id(amp_temp).state < 70.0) return false;  // off again below 70 C
       return id(amp_hot).state;
     on_press:
       - if:
@@ -186,7 +332,7 @@ binary_sensor:
           then:
             - logger.log:
                 level: WARN
-                format: "Amp above 70 C: cutting volume to 30%%"
+                format: "Amp above 75 C: cutting volume to 30%%"
             - media_player.volume_set:
                 id: player
                 volume: 30%
@@ -257,11 +403,169 @@ select:
   - platform: tas58xx
     mixer_mode:
       name: Amp channel mode   # Stereo / Stereo inverse / Mono / Left / Right
+    eq_mode:
+      id: eq_mode
+      name: EQ mode            # Off / EQ 15 Band
+  # One-tap EQ presets: sets all 15 sliders (fine-tune them afterwards if you like)
+  - platform: template
+    id: eq_preset
+    name: EQ preset
+    optimistic: true
+    options:
+      - Custom
+      - Flat
+      - Ceiling bass lift
+      - Speech
+      - Night (less bass)
+    initial_option: Custom
+    restore_value: true
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "Flat";'
+            then:
+              - number.set: {id: eq_20, value: 0}
+              - number.set: {id: eq_31p5, value: 0}
+              - number.set: {id: eq_50, value: 0}
+              - number.set: {id: eq_80, value: 0}
+              - number.set: {id: eq_125, value: 0}
+              - number.set: {id: eq_200, value: 0}
+              - number.set: {id: eq_315, value: 0}
+              - number.set: {id: eq_500, value: 0}
+              - number.set: {id: eq_800, value: 0}
+              - number.set: {id: eq_1250, value: 0}
+              - number.set: {id: eq_2000, value: 0}
+              - number.set: {id: eq_3150, value: 0}
+              - number.set: {id: eq_5000, value: 0}
+              - number.set: {id: eq_8000, value: 0}
+              - number.set: {id: eq_16000, value: 0}
+        - if:
+            condition:
+              lambda: 'return x == "Ceiling bass lift";'
+            then:
+              - number.set: {id: eq_20, value: 0}
+              - number.set: {id: eq_31p5, value: 0}
+              - number.set: {id: eq_50, value: 2}
+              - number.set: {id: eq_80, value: 4}
+              - number.set: {id: eq_125, value: 4}
+              - number.set: {id: eq_200, value: 2}
+              - number.set: {id: eq_315, value: 0}
+              - number.set: {id: eq_500, value: 0}
+              - number.set: {id: eq_800, value: 0}
+              - number.set: {id: eq_1250, value: 0}
+              - number.set: {id: eq_2000, value: 0}
+              - number.set: {id: eq_3150, value: 0}
+              - number.set: {id: eq_5000, value: 0}
+              - number.set: {id: eq_8000, value: 0}
+              - number.set: {id: eq_16000, value: 0}
+        - if:
+            condition:
+              lambda: 'return x == "Speech";'
+            then:
+              - number.set: {id: eq_20, value: -6}
+              - number.set: {id: eq_31p5, value: -6}
+              - number.set: {id: eq_50, value: -4}
+              - number.set: {id: eq_80, value: -2}
+              - number.set: {id: eq_125, value: 0}
+              - number.set: {id: eq_200, value: 0}
+              - number.set: {id: eq_315, value: 0}
+              - number.set: {id: eq_500, value: 1}
+              - number.set: {id: eq_800, value: 2}
+              - number.set: {id: eq_1250, value: 3}
+              - number.set: {id: eq_2000, value: 3}
+              - number.set: {id: eq_3150, value: 2}
+              - number.set: {id: eq_5000, value: 0}
+              - number.set: {id: eq_8000, value: -2}
+              - number.set: {id: eq_16000, value: -4}
+        - if:
+            condition:
+              lambda: 'return x == "Night (less bass)";'
+            then:
+              - number.set: {id: eq_20, value: -6}
+              - number.set: {id: eq_31p5, value: -6}
+              - number.set: {id: eq_50, value: -5}
+              - number.set: {id: eq_80, value: -4}
+              - number.set: {id: eq_125, value: -2}
+              - number.set: {id: eq_200, value: 0}
+              - number.set: {id: eq_315, value: 0}
+              - number.set: {id: eq_500, value: 0}
+              - number.set: {id: eq_800, value: 0}
+              - number.set: {id: eq_1250, value: 0}
+              - number.set: {id: eq_2000, value: 0}
+              - number.set: {id: eq_3150, value: 0}
+              - number.set: {id: eq_5000, value: 0}
+              - number.set: {id: eq_8000, value: 0}
+              - number.set: {id: eq_16000, value: 0}
+
+# 15-band EQ, -15 to +15 dB per band, applied to both channels,
+# plus left/right channel levels for balance
+number:
+  - platform: tas58xx
+    channel_volume_left:
+      name: Balance left level
+      entity_category: config
+    channel_volume_right:
+      name: Balance right level
+      entity_category: config
+    left_eq_gain_20Hz:
+      id: eq_20
+      name: EQ 20 Hz
+    left_eq_gain_31.5Hz:
+      id: eq_31p5
+      name: EQ 31.5 Hz
+    left_eq_gain_50Hz:
+      id: eq_50
+      name: EQ 50 Hz
+    left_eq_gain_80Hz:
+      id: eq_80
+      name: EQ 80 Hz
+    left_eq_gain_125Hz:
+      id: eq_125
+      name: EQ 125 Hz
+    left_eq_gain_200Hz:
+      id: eq_200
+      name: EQ 200 Hz
+    left_eq_gain_315Hz:
+      id: eq_315
+      name: EQ 315 Hz
+    left_eq_gain_500Hz:
+      id: eq_500
+      name: EQ 500 Hz
+    left_eq_gain_800Hz:
+      id: eq_800
+      name: EQ 800 Hz
+    left_eq_gain_1250Hz:
+      id: eq_1250
+      name: EQ 1250 Hz
+    left_eq_gain_2000Hz:
+      id: eq_2000
+      name: EQ 2000 Hz
+    left_eq_gain_3150Hz:
+      id: eq_3150
+      name: EQ 3150 Hz
+    left_eq_gain_5000Hz:
+      id: eq_5000
+      name: EQ 5000 Hz
+    left_eq_gain_8000Hz:
+      id: eq_8000
+      name: EQ 8000 Hz
+    left_eq_gain_16000Hz:
+      id: eq_16000
+      name: EQ 16000 Hz
 
 switch:
   - platform: tas58xx
-    activate:
-      name: Amp active         # off = amp deep sleep; ON again after every boot
+    enable_dac:
+      id: amp_enable
+      name: Amp active         # off = amp sleep; turns back on automatically when audio starts
+      restore_mode: ALWAYS_ON
+  - platform: template
+    id: amp_auto_sleep
+    name: Amp auto-sleep when idle
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
   - platform: template
     id: auto_volume_cut
     name: Cut volume when amp hot
