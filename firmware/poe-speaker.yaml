@@ -1,5 +1,5 @@
 # PoE+ ESP32-S3 stereo speaker (Rev A base board + ESP32-S3 DevKitC-1 N16R8)
-# Public build: no Wi-Fi, no secrets. Each board gets a unique name from its MAC,
+# Public build: no secrets (Wi-Fi is set up on the board itself, see the network section). Each board gets a unique name from its MAC,
 # and Home Assistant sets its own API encryption key when the board is adopted.
 substitutions:
   name: poe-speaker
@@ -11,7 +11,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: ramapge123.poe-speaker
-    version: "0.4.1"     # bump this and tag the repo vX.Y.Z to release
+    version: "0.5.0"     # bump this and tag the repo vX.Y.Z to release
   on_boot:
     # Workaround: the community tas58xx driver ANDs the modulation bits instead of
     # setting them, so "modulation: 1SPW_MODE" never takes effect and the amp runs
@@ -58,6 +58,9 @@ esp32:
 psram:
   mode: octal
   speed: 80MHz
+  # The N16R8's octal PSRAM limits the module to 65 C ambient. ECC raises that
+  # to 85 C for 1/16 of the PSRAM (8 MB -> 7.5 MB usable) and a little speed.
+  enable_ecc: true
 
 logger:
 
@@ -92,8 +95,34 @@ dashboard_import:
   package_import_url: github://ramapge123/poe-speaker-firmware/firmware/poe-speaker.yaml@main
   import_full_config: false
 
-# Wired only: Ethernet (W5500 via the PoE jack). Wi-Fi removed so the board has
-# a single IP and Sendspin's clock sync runs over one interface.
+# ---------------------------------------------------------------------------
+# Network: Ethernet first, Wi-Fi as a fallback
+# Ethernet (W5500 via the PoE jack) is the normal path. If Ethernet has no link
+# for 30 s (e.g. powered from the barrel jack with no network cable), Wi-Fi is
+# switched on. When Ethernet comes back and stays up for 10 s, Wi-Fi is switched
+# off again, so only one interface is ever active (one IP for Home Assistant and
+# Music Assistant, and Sendspin's clock sync runs over one interface).
+#
+# No Wi-Fi details are built in. The first time Wi-Fi comes on, the board opens
+# a "PoE Speaker Setup" hotspot: join it and pick your network on the page that
+# opens (or use Improv over the USB port). The board remembers it after that.
+# ---------------------------------------------------------------------------
+network:
+  priority:
+    - ethernet
+    - wifi
+
+wifi:
+  enable_on_boot: false   # only turned on by the fallback below
+  power_save_mode: none   # no radio sleep while streaming audio
+  reboot_timeout: 0s      # never reboot for lack of Wi-Fi; Ethernet may be the path
+  ap:
+    ssid: PoE Speaker Setup
+
+captive_portal:
+
+improv_serial:
+
 ethernet:
   type: W5500
   clk_pin: GPIO12        # SPI_SCLK
@@ -245,6 +274,14 @@ media_player:
                 value: 'true'
 
 globals:
+  - id: eth_up_ms         # last time Ethernet was seen connected
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: eth_down_ms       # last time Ethernet was seen disconnected
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
   - id: eq_applied
     type: bool
     restore_value: false
@@ -254,9 +291,41 @@ globals:
     restore_value: false
     initial_value: '0'
 
-# Auto-sleep: put the amp to sleep after 5 minutes with nothing playing.
-# Sleep keeps all amp settings (1SPW, EQ, gain); only the output stage stops switching.
 interval:
+  # Network fallback: Wi-Fi on after 30 s without Ethernet, off again after
+  # Ethernet has been back for 10 s
+  - interval: 2s
+    then:
+      - if:
+          condition:
+            ethernet.connected:
+          then:
+            - lambda: 'id(eth_up_ms) = millis();'
+            - if:
+                condition:
+                  and:
+                    - wifi.enabled:
+                    - lambda: 'return (millis() - id(eth_down_ms)) > 10000UL;'
+                then:
+                  - logger.log: "Ethernet is back: switching Wi-Fi off"
+                  - wifi.disable:
+          else:
+            - lambda: 'id(eth_down_ms) = millis();'
+            - if:
+                condition:
+                  and:
+                    - switch.is_on: wifi_fallback
+                    - not:
+                        wifi.enabled:
+                    - lambda: 'return (millis() - id(eth_up_ms)) > 30000UL;'
+                then:
+                  - logger.log:
+                      level: WARN
+                      format: "No Ethernet for 30 s: switching Wi-Fi on"
+                  - wifi.enable:
+
+  # Auto-sleep: put the amp to sleep after 5 minutes with nothing playing.
+  # Sleep keeps all amp settings (1SPW, EQ, gain); only the output stage stops switching.
   - interval: 30s
     then:
       - if:
@@ -281,6 +350,21 @@ interval:
 # Board sensors
 # ---------------------------------------------------------------------------
 binary_sensor:
+  # Which network the speaker is using
+  - platform: template
+    name: On Wi-Fi
+    icon: mdi:wifi
+    entity_category: diagnostic
+    lambda: |-
+      return wifi::global_wifi_component != nullptr &&
+             wifi::global_wifi_component->is_connected();
+  - platform: template
+    name: Ethernet link
+    icon: mdi:ethernet
+    entity_category: diagnostic
+    lambda: |-
+      return ethernet::global_eth_component != nullptr &&
+             ethernet::global_eth_component->is_connected();
   - platform: gpio
     name: PoE+ detected
     pin:
@@ -385,6 +469,10 @@ sensor:
   - platform: uptime
     name: Uptime
     entity_category: diagnostic
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 60s
+    entity_category: diagnostic
   - platform: internal_temperature
     name: ESP temperature
     entity_category: diagnostic
@@ -397,6 +485,11 @@ sensor:
       name: Loop time
 
 text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: Wi-Fi IP
+    ssid:
+      name: Wi-Fi SSID
   - platform: ethernet_info
     ip_address:
       name: Ethernet IP
@@ -603,6 +696,20 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
     entity_category: config
+  - platform: template
+    id: wifi_fallback
+    name: Wi-Fi fallback when Ethernet is down
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    turn_off_action:
+      - if:
+          condition:
+            and:
+              - wifi.enabled:
+              - ethernet.connected:
+          then:
+            - wifi.disable:
   - platform: template
     id: auto_volume_cut
     name: Cut volume when amp hot

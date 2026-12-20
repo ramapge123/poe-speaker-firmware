@@ -1,8 +1,8 @@
 # PoE Speaker firmware
 
 ESPHome firmware for the PoE+ ESP32-S3 stereo speaker (Rev A base board with an
-ESP32-S3 DevKitC-1 N16R8). Wired Ethernet only (W5500), TAS5805M amp, Sendspin
-player for Music Assistant.
+ESP32-S3 DevKitC-1 N16R8). Ethernet (W5500) with Wi-Fi as a fallback, TAS5805M
+amp, Sendspin player for Music Assistant.
 
 - **Install page:** https://ramapge123.github.io/poe-speaker-firmware/ (first flash over USB)
 - **Config:** [`firmware/poe-speaker.yaml`](firmware/poe-speaker.yaml)
@@ -35,7 +35,13 @@ update within 6 hours.
 
 ## Notes for testers
 
-- Needs Ethernet: PoE+ (802.3at) or 24 V on the barrel jack.
+- Power: PoE+ (802.3at) on the network port, or 24 V on the barrel jack.
+- Network: Ethernet is used whenever it has a link. With no Ethernet link for
+  30 s (for example on the barrel jack with no network cable), Wi-Fi turns on.
+  The first time, the board opens a **PoE Speaker Setup** hotspot: join it and
+  choose your Wi-Fi on the page that opens (or set it over USB with Improv at
+  https://web.esphome.io). When Ethernet comes back, Wi-Fi turns off again. The
+  "Wi-Fi fallback when Ethernet is down" switch in Home Assistant turns this off.
 - Each board names itself `poe-speaker-xxxxxx` from its MAC address.
 - Home Assistant sets the API encryption key when you add the board.
 - Some cheap PoE switches don't power the board (detection issue under investigation). Branded 802.3at switches and injectors work.
